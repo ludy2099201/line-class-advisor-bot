@@ -1,5 +1,6 @@
-# Railway 獨立 LINE webhook worker service 設定
-# 在 worker service 設定中將 Config File Path 指向 /railway.worker.toml。
+# Railway 舊版 Config as Code worker 設定（已棄用，硬截止日 2027-01-01）
+# 新版 Infrastructure as Code 設定位於 /.railway/railway.ts。
+# 在 worker service 完成 `railway config migrate cutover` 前請勿刪除此檔。
 
 [build]
 builder = "NIXPACKS"

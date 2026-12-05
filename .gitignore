@@ -49,3 +49,6 @@ logs/
 # OS
 .DS_Store
 Thumbs.db
+
+# Railway IaC cutover snapshot (local undo state)
+.railway/.cac-migration.json

@@ -1,6 +1,6 @@
 """
 Gunicorn 設定檔
-Railway 部署時由 railway.toml 的 startCommand 載入。
+Railway 部署時由 .railway/railway.ts（及切換過渡期的 railway.toml）的 startCommand 載入。
 """
 import os
 

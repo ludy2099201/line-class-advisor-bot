@@ -1,16 +1,14 @@
-# Railway 部署設定
-# 文件：https://docs.railway.com/reference/config-as-code
+# Railway 舊版 Config as Code 部署設定（已棄用，硬截止日 2027-01-01）
+# 新版 Infrastructure as Code 設定位於 /.railway/railway.ts。
+# 請在完成 `railway config migrate cutover` 後再刪除此檔，否則既有服務部署會找不到設定檔。
 
 [build]
 builder = "NIXPACKS"
 # Nixpacks 自動偵測 Python 版本（依 .python-version 或 runtime.txt）
 
 [deploy]
-# --workers 2：Railway Free tier 建議 2 個 worker
-# --timeout 60：LINE Webhook 最長等待 60 秒
-# --keep-alive 5：保持連線以減少 cold start 影響
-# --access-logfile - / --error-logfile -：輸出到 stdout，Railway 可收集
-startCommand = "gunicorn main:app --bind 0.0.0.0:$PORT --workers 2 --timeout 60 --keep-alive 5 --access-logfile - --error-logfile -"
+# 統一載入 gunicorn.conf.py，確保 preload_app、graceful_timeout、WEB_CONCURRENCY 與 LOG_LEVEL 生效
+startCommand = "gunicorn main:app --config gunicorn.conf.py"
 
 # 就緒檢查：production 缺少安全關鍵設定時 /readyz 回傳 503，
 # Railway 不會將流量切換到尚未可安全處理 webhook 的新版本。
