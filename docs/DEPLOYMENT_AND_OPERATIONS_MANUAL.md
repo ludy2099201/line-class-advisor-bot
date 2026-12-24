@@ -92,7 +92,7 @@ Notion 欄位名稱在目前程式中具有業務意義；管理者變更欄位�
 | `NOTION_DB_AI_ALERTS` | 風險事件 | 事件標題（Title）、類型（Select）、等級（Select）、摘要（Rich Text）、處理狀態（Status） |
 | `NOTION_DB_STAFF` | 保留/遷移用設定 | 目前程式不讀取 Staff 資料庫；授權來源是 `ADMIN_LINE_USER_IDS` 與 `STAFF_LINE_USER_IDS` |
 | `NOTION_DB_CLASSES` | 班級資料 | 班名（Title）、開課中（Checkbox）、時段（Rich Text）、上課週幾（Multi-select） |
-| `NOTION_DB_NOTES` | 課後筆記 | 筆記標題（Title）、學生姓名（Rich Text）、記錄日期（Date）；課程、老師、學習表現、情緒狀態、筆記內容、追蹤事項與 LINE 記錄者 userId 為程式會使用但可依流程留空的欄位 |
+| `NOTION_DB_NOTES` | 課後筆記 | 必要：筆記標題（Title）、學生姓名（Rich Text）、記錄日期（Date）、老師（Rich Text）、學習表現（Select）、情緒狀態（Select）、筆記內容（Rich Text）、LINE 記錄者 userId（Rich Text）；可留空：課程、追蹤事項（皆 Rich Text） |
 
 `scripts/validate_notion_schema.py` 是 deployment 前後的唯讀 schema contract 檢查：它只呼叫 Notion database metadata API，不建立或修改資料。必填欄位缺失會失敗；選填欄位若存在但型別錯誤也會失敗。請在已載入 `NOTION_API_TOKEN` 與所有目標功能 `NOTION_DB_*` 的受控環境執行（目前不包含未被程式讀取的 `NOTION_DB_STAFF`）：
 
