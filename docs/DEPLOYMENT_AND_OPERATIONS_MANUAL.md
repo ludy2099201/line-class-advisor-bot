@@ -97,10 +97,14 @@ Notion 欄位名稱在目前程式中具有業務意義；管理者變更欄位�
 `scripts/validate_notion_schema.py` 是 deployment 前後的唯讀 schema contract 檢查：它只呼叫 Notion database metadata API，不建立或修改資料。必填欄位缺失會失敗；選填欄位若存在但型別錯誤也會失敗。請在已載入 `NOTION_API_TOKEN` 與所有目標功能 `NOTION_DB_*` 的受控環境執行（目前不包含未被程式讀取的 `NOTION_DB_STAFF`）：
 
 ```bash
+# production 預設檢查所有程式支援的功能資料庫
 python scripts/validate_notion_schema.py
+
+# 若明確停用課後筆記，可略過該資料庫；也可用 --only 指定子集
+python scripts/validate_notion_schema.py --skip NOTION_DB_NOTES
 ```
 
-輸出只包含 database label、欄位名稱與型別 mismatch，不包含 token 或資料庫內容。若輸出 `config_missing`，先確認裝載的是 web/worker 所需的完整 production 變數名稱，而不是只複製部分 service variables。此檢查目前驗證欄位名稱與型別，不能證明 Select/Status option、relation 目標或資料內容正確；這些仍需 staging 流程測試。
+輸出只包含 database label、欄位名稱與型別 mismatch，不包含 token 或資料庫內容。若輸出 `config_missing`，先確認裝載的是 web/worker 所需的完整 production 變數名稱，而不是只複製部分 service variables；若該功能已停用，必須以 `--skip` 或 `--only` 明確排除，而不是讓缺漏混在失敗清單中。此檢查目前驗證欄位名稱與型別，不能證明 Select/Status option、relation 目標或資料內容正確；這些仍需 staging 流程測試。
 
 Notion API 的平均 connection 限制為每秒三個請求，並存在 workspace 共用限制；所以不得以大量同時查詢替代快取或批次規劃。[6] 若新增資料庫欄位或調整型別，應先建立 staging database、執行測試，並在變更窗口後觀察 `Notion query failed`、`validation_error` 與 429/529 日誌。
 

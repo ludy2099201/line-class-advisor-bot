@@ -192,9 +192,11 @@ railway config plan
 
 ```bash
 python scripts/validate_notion_schema.py
+# 若明確停用某功能，例如課後筆記：
+python scripts/validate_notion_schema.py --skip NOTION_DB_NOTES
 ```
 
-欄位 contract 與變更流程請以 [docs/DEPLOYMENT_AND_OPERATIONS_MANUAL.md](docs/DEPLOYMENT_AND_OPERATIONS_MANUAL.md) 第 4 節為準。任何欄位名稱、型別或 option 變更都應先在 staging 驗證，再進 production 變更窗口。
+欄位 contract、`--only`/`--skip` 用法與變更流程請以 [docs/DEPLOYMENT_AND_OPERATIONS_MANUAL.md](docs/DEPLOYMENT_AND_OPERATIONS_MANUAL.md) 第 4 節為準。任何欄位名稱、型別或 option 變更都應先在 staging 驗證，再進 production 變更窗口。
 
 ---
 

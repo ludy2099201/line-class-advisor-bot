@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """驗證直接依賴的 Notion 資料庫 schema；不建立或修改任何 Notion 資料。"""
+import argparse
 import os
-from typing import Dict, Iterable, Tuple
+from typing import Dict, Iterable, Sequence, Tuple
 
 import requests
 
@@ -119,7 +120,33 @@ CONTRACTS: Iterable[Tuple[str, str, Dict[str, PropertyContract]]] = (
 )
 
 
-def main() -> int:
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    env_names = [env_name for env_name, _, _ in CONTRACTS]
+    parser = argparse.ArgumentParser(description=__doc__)
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--only", nargs="+", choices=env_names, metavar="NOTION_DB_*",
+        help="只檢查指定的資料庫環境變數",
+    )
+    selection.add_argument(
+        "--skip", nargs="+", choices=env_names, metavar="NOTION_DB_*",
+        help="略過已停用功能的資料庫環境變數",
+    )
+    return parser.parse_args(argv)
+
+
+def _selected_contracts(args: argparse.Namespace):
+    if args.only:
+        wanted = set(args.only)
+        return [item for item in CONTRACTS if item[0] in wanted]
+    if args.skip:
+        skipped = set(args.skip)
+        return [item for item in CONTRACTS if item[0] not in skipped]
+    return list(CONTRACTS)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
     token = os.environ.get("NOTION_API_TOKEN", "")
     if not token:
         print("schema_check status=failed reason=NOTION_API_TOKEN_missing")
@@ -127,7 +154,7 @@ def main() -> int:
 
     headers = {"Authorization": f"Bearer {token}", "Notion-Version": API_VERSION}
     failures = []
-    for env_name, label, properties in CONTRACTS:
+    for env_name, label, properties in _selected_contracts(args):
         database_id = os.environ.get(env_name, "")
         if not database_id:
             failures.append(f"{label}:config_missing:{env_name}")
