@@ -1,12 +1,12 @@
 # LINE Class Advisor Bot 部署與維運手冊
 
-**適用版本：** `main` 分支，包含提交 `dffb3a9 feat: harden webhook and risk handling` 之後的安全與可靠性機制。
+**適用版本：** `main` 分支，包含背景 webhook worker、production fail-closed 政策與 Railway Infrastructure as Code（IaC）遷移後的維運方式。
 
 **部署目標：** Railway + LINE Messaging API + Notion API + Gemini API + Redis。
 
 **文件擁有者：** 補習班系統管理者與指定維運人員。
 
-**最後更新：** 2026-08-14（GMT+8）。
+**最後更新：** 2026-12-24（GMT+8）。
 
 ## 1. 目的、系統邊界與責任
 
@@ -18,18 +18,19 @@
 
 | 系統元件 | 職責 | 維運責任人 | 不應存放的內容 |
 |---|---|---|---|
-| Railway Web Service | 執行 Flask/Gunicorn、公開 HTTPS webhook、收集 stdout/stderr | 系統管理者 | API 金鑰、學生原文紀錄 |
+| Railway Web Service | 執行 Flask/Gunicorn、公開 HTTPS webhook、驗簽、去重與入列 | 系統管理者 | API 金鑰、學生原文紀錄 |
+| Railway Worker Service | 執行 RQ worker、LineRouter、Notion/Gemini/LINE side effect | 系統管理者 | API 金鑰、學生原文紀錄或 traceback |
 | LINE Messaging API | 接收 webhook、回覆群組、推播給管理員 | LINE Channel 管理者 | Channel Secret 的明文截圖或聊天轉傳 |
 | Notion | FAQ、課表、作業、請假、班級綁定、警示與筆記資料 | 行政資料管理者 | 不必要的完整對話抄本或 debug 資料 |
 | Gemini API | FAQ fallback 與受限的風險分類 | 系統管理者 | 未去識別化的大量學生資料集 |
-| Redis | session 與 webhook event 去重 | 系統管理者 | 長期業務主檔或人工處置結論 |
+| Redis | session、webhook event 去重、RQ queue 與低敏感快取 | 系統管理者 | 長期業務主檔或人工處置結論 |
 | GitHub | 原始碼、CI、Dependabot、變更審查 | 程式碼擁有者 | `.env`、token、匯出的真實個資資料 |
 
 ## 2. 架構與關鍵資料流
 
 LINE 將 event POST 到 `/linebot`。程式先以未修改的 raw request body 驗證 `X-Line-Signature`，再以 `webhookEventId` 在 Redis 建立 24 小時的原子去重鎖；若同一 event 重送，系統會回 `200` 但不再次寫入 Notion 或再次回覆。LINE 官方要求驗簽前不可反序列化、替換或跳脫 request body，且簽章不符時不得處理 event。[4]
 
-通過邊界檢查的 event 才會由 `LineRouter` 分派至各 handler。需要讀寫營運資料時會使用 Notion；需要語意回答或風險分類時才會呼叫 Gemini。Notion 的唯讀查詢具受上限的 429、529、5xx 與網路錯誤重試；資料寫入不自動重試，以降低未知結果時產生重複資料的風險。Notion 要求 client 處理 429/529、尊重 `Retry-After`，並以 queue、bounded backoff 與 jitter 避免重試風暴。[6]
+通過邊界檢查並成功入列的 event，會由 worker 內的 `LineRouter` 分派至各 handler。需要讀寫營運資料時會使用 Notion；需要語意回答或風險分類時才會呼叫 Gemini。Notion 的唯讀查詢具受上限的 429、529、5xx 與網路錯誤重試；資料寫入不自動重試，以降低未知結果時產生重複資料的風險。Notion 要求 client 處理 429/529、尊重 `Retry-After`，並以 queue、bounded backoff 與 jitter 避免重試風暴。[6]
 
 ```text
 LINE Platform
@@ -46,10 +47,14 @@ Redis event claim (webhookEventId, 24 h TTL)
   ├── Redis unavailable in production → 503，請 LINE 重送
   │
   ▼
-LineRouter → FAQ / 課表 / 作業 / 請假 / 筆記 / RiskHandler
-  │                   │                     │
-  ▼                   ▼                     ▼
-LINE Reply/Push      Notion              Gemini
+Redis + RQ queue（預設 line_webhooks）
+  │
+  ├── Queue unavailable → 釋放未入列 claim，回 503 請 LINE 重送
+  ▼
+worker service → LineRouter → FAQ / 課表 / 作業 / 請假 / 筆記 / RiskHandler
+  │                                  │                     │
+  ▼                                  ▼                     ▼
+LINE Reply/Push                     Notion               Gemini
 ```
 
 ### 2.1 背景 webhook worker
@@ -74,20 +79,32 @@ web service 在完成驗簽、JSON 解析與 Redis event claim 後，會將單�
 
 ## 4. Notion 資料庫準備與 schema 管理
 
-Notion 欄位名稱在目前程式中具有業務意義；管理者變更欄位名稱或型別前，應先在 staging 驗證。請將 integration 分享給下列必要資料庫，而不是上層 workspace 或無關私人頁面。欄位名稱應保持一致，避免程式讀取空值或寫入失敗。
+Notion 欄位名稱在目前程式中具有業務意義；管理者變更欄位名稱或型別前，應先在 staging 驗證。請將 integration 分享給下列程式使用或保留的資料庫，而不是上層 workspace 或無關私人頁面。欄位名稱應保持一致，避免程式讀取空值或寫入失敗。
 
 | 資料庫環境變數 | 用途 | 最小必要欄位 |
 |---|---|---|
 | `NOTION_DB_FAQ` | FAQ 回覆 | 問題（Title）、答案（Rich Text）、關鍵字（Rich Text 或 Multi-select）、啟用（Checkbox） |
-| `NOTION_DB_SCHEDULE` | 每日課表 | 課程標題（Title）、上課時段（Date）、課程主題（Rich Text）、教室（Rich Text）、備註（Rich Text） |
-| `NOTION_DB_HOMEWORK` | 作業 | 作業名稱（Title）、科目（Select）、截止日（Date）、內容（Rich Text）、班級（Rich Text） |
-| `NOTION_DB_EXAMS` | 考試範圍 | 考試名稱（Title）、科目（Select）、考試日期（Date）、範圍（Rich Text）、班級（Rich Text） |
-| `NOTION_DB_LEAVES` | 請假紀錄 | 學生姓名（Title）、請假日期（Date）、原因（Rich Text）、狀態（Status） |
-| `NOTION_DB_LINE_GROUPS` | 群組與班級對照 | 群組名稱（Title）、LINE groupId（Rich Text）、對應班級（Relation 或既有程式支援格式） |
-| `NOTION_DB_AI_ALERTS` | 風險事件 | 事件標題（Title）、類型（Select）、等級（Select）、摘要（Rich Text） |
-| `NOTION_DB_STAFF` | 教職員資料 | 依機構實際 schema；僅授權必要角色 |
-| `NOTION_DB_CLASSES` | 班級資料 | 班級名稱與供群組綁定使用的識別資料 |
-| `NOTION_DB_NOTES` | 課後筆記 | 由現有 `NoteHandler`/`NotionService` 所需的學生、日期、課程、表現、情緒、內容與追蹤欄位 |
+| `NOTION_DB_SCHEDULE` | 每日課表 | 必要：課程標題（Title）、上課時段（Date）；顯示用：課程主題、教室、備註（皆 Rich Text） |
+| `NOTION_DB_HOMEWORK` | 作業 | 必要：作業名稱（Title）、截止日（Date）、班級（Rich Text）；顯示用：科目（Select）、內容（Rich Text） |
+| `NOTION_DB_EXAMS` | 考試範圍 | 必要：考試名稱（Title）、考試日期（Date）；顯示用：科目（Select）、範圍（Rich Text）、班級（Rich Text） |
+| `NOTION_DB_LEAVES` | 請假紀錄 | 學生姓名（Title）、請假日期（Date）、原因（Rich Text）、登記來源（Select）、狀態（Status）、userId_hash（Rich Text） |
+| `NOTION_DB_LINE_GROUPS` | 群組與班級對照 | 群組名稱（Title）、LINE groupId（Rich Text）、對應班級（Rich Text）、啟用狀態（Select） |
+| `NOTION_DB_AI_ALERTS` | 風險事件 | 事件標題（Title）、類型（Select）、等級（Select）、摘要（Rich Text）、處理狀態（Status） |
+| `NOTION_DB_STAFF` | 保留/遷移用設定 | 目前程式不讀取 Staff 資料庫；授權來源是 `ADMIN_LINE_USER_IDS` 與 `STAFF_LINE_USER_IDS` |
+| `NOTION_DB_CLASSES` | 班級資料 | 班名（Title）、開課中（Checkbox）、時段（Rich Text）、上課週幾（Multi-select） |
+| `NOTION_DB_NOTES` | 課後筆記 | 必要：筆記標題（Title）、學生姓名（Rich Text）、記錄日期（Date）、老師（Rich Text）、學習表現（Select）、情緒狀態（Select）、筆記內容（Rich Text）、LINE 記錄者 userId（Rich Text）；可留空：課程、追蹤事項（皆 Rich Text） |
+
+`scripts/validate_notion_schema.py` 是 deployment 前後的唯讀 schema contract 檢查：它只呼叫 Notion database metadata API，不建立或修改資料。必填欄位缺失會失敗；選填欄位若存在但型別錯誤也會失敗。請在已載入 `NOTION_API_TOKEN` 與所有目標功能 `NOTION_DB_*` 的受控環境執行（目前不包含未被程式讀取的 `NOTION_DB_STAFF`）：
+
+```bash
+# production 預設檢查所有程式支援的功能資料庫
+python scripts/validate_notion_schema.py
+
+# 若明確停用課後筆記，可略過該資料庫；也可用 --only 指定子集
+python scripts/validate_notion_schema.py --skip NOTION_DB_NOTES
+```
+
+輸出只包含 database label、欄位名稱與型別 mismatch，不包含 token 或資料庫內容。若輸出 `config_missing`，先確認裝載的是 web/worker 所需的完整 production 變數名稱，而不是只複製部分 service variables；若該功能已停用，必須以 `--skip` 或 `--only` 明確排除，而不是讓缺漏混在失敗清單中。此檢查目前驗證欄位名稱與型別，不能證明 Select/Status option、relation 目標或資料內容正確；這些仍需 staging 流程測試。
 
 Notion API 的平均 connection 限制為每秒三個請求，並存在 workspace 共用限制；所以不得以大量同時查詢替代快取或批次規劃。[6] 若新增資料庫欄位或調整型別，應先建立 staging database、執行測試，並在變更窗口後觀察 `Notion query failed`、`validation_error` 與 429/529 日誌。
 
@@ -105,10 +122,11 @@ Notion API 的平均 connection 限制為每秒三個請求，並存在 workspac
 | `ADMIN_LINE_USER_ID` | 必填 | 接收風險人工告警的管理員 user ID；建議另有機構備援流程 |
 | `ADMIN_LINE_USER_IDS` | 選填 | 其他可執行群組綁定與課後筆記操作的管理員 LINE user ID，以逗號分隔 |
 | `STAFF_LINE_USER_IDS` | 選填 | 可在私訊新增與查詢課後筆記的教職員 LINE user ID，以逗號分隔；未設定時僅主要管理員可操作 |
-| `REDIS_URL` | 必填 | production session、webhook 去重與低敏感 FAQ／開課班級快取；不可用時 `/readyz` 應視為不可接流量 |
+| `REDIS_URL` | 必填 | production session、webhook 去重、RQ queue 與低敏感 FAQ／開課班級快取；不可用時 `/readyz` 應視為不可接流量 |
 | `FAQ_CACHE_TTL_SECONDS`、`CLASS_LIST_CACHE_TTL_SECONDS` | 選填 | 僅控制 FAQ 與開課班級清單快取，預設分別為 900 與 300 秒；不得用於學生筆記、請假、群組或風險資料 |
 | `WEBHOOK_QUEUE_NAME` | web／worker 必填 | 兩個 service 必須完全相同，預設 `line_webhooks` |
 | `WEBHOOK_JOB_TIMEOUT_SECONDS` | 選填 | 單一 worker job 的最長執行秒數，預設 120 |
+| `WEBHOOK_PENDING_TTL_SECONDS` | 選填 | web 成功入列前 pending event claim 的保護秒數，預設 120；一般不需調整 |
 | `WEBHOOK_JOB_MAX_RETRIES` | 選填 | 預設 0；整個 event 未具完整跨服務冪等性前不得提高 |
 | `WEBHOOK_JOB_RETRY_INTERVALS` | 選填 | 僅在未來安全啟用 job retry 後才生效，預設 `10,60,300` |
 | `LLM_MODEL` | 選填 | 未設時使用程式預設 `gemini-3.1-flash-lite`；變更前先在 staging 評估 |
@@ -118,6 +136,8 @@ Notion API 的平均 connection 限制為每秒三個請求，並存在 workspac
 | `LOG_LEVEL`、`WEB_CONCURRENCY`、`PORT` | 由平台/維運設定 | 可依 Railway 與容量調整；不要把 token 放入任何 log 設定 |
 
 在 Railway Variables 輸入值後，先確認變數名稱完全匹配，再執行部署。變數缺失時 `/readyz` 會回應 `missing_config` 的**名稱**，不會回傳其值；這是排障時應使用的唯一診斷方式。
+
+Railway IaC 預設擁有 service variables 的管理權：已存在於 Railway 的變數必須在 `.railway/railway.ts` 中宣告、以 `preserve()` 保留，或明確列入 project variables ignore policy。新增任何 optional tuning variable 前，應在同一個變更中更新 IaC 或 ignore policy，並以 `railway config plan` 確認不會意外刪除或覆寫其他變數。[2]
 
 ## 6. 本機開發與 staging 驗證
 
@@ -140,7 +160,7 @@ cp .env.example .env
 # 編輯 .env：APP_ENV=development
 
 # 5. 執行測試與語法檢查
-python -m compileall -q app scripts main.py
+python -m compileall -q app scripts main.py worker.py
 pytest -q
 pip-audit -r requirements.txt
 # 在已載入 staging 或 production Notion 設定的受控環境中執行；僅讀取 metadata。
@@ -154,20 +174,25 @@ gunicorn main:app --config gunicorn.conf.py
 
 ## 7. Railway 正式部署程序
 
-本專案以根目錄的 `railway.toml` 描述建置與啟動設定，使用 Nixpacks 建置並以 Gunicorn 啟動 `main:app`。Railway 在每次部署時會讀取 `railway.toml`，且程式碼中的設定會覆寫 Dashboard 對該次部署的相同設定。[2] 目前設定使用 `/readyz` 作為 healthcheck path；Railway 只有在此端點回 `200` 後才會將新 deployment 設為 active。[3]
+本專案 production 以 `.railway/railway.ts` 的 Railway Infrastructure as Code（IaC）描述三個 resource：公開的 `web` service、無公開網域的 `line-class-advisor-bot` RQ worker service，以及 `Redis` 與其 volume。兩個 application service 皆以 `RAILPACK` 建置；web 的 start command 是 `gunicorn main:app --config gunicorn.conf.py` 並使用 `/readyz` healthcheck，worker 的 start command 是 `python worker.py` 且不應有 public domain。[2][3]
 
-### 7.1 初次部署
+`.railway/railway.ts` **不會**因為 Git push 或一般 deployment 自動套用；只有授權維運人員在正確 project/environment link 後執行 Railway CLI，才會改變線上設定。任何 IaC 變更都必須先執行 `railway config plan`，確認 diff 只包含預期變更，沒有 service/volume delete、意外 variable 變更或非目標 service 變更，才可由核准人員執行 `railway config apply`。[2]
 
-請先在 Railway 建立 Project 與 production environment，再建立 Web Service 並連接 GitHub repository 的 `main` 分支。完成後加入 Redis；確認 Railway 注入或自行設定 `REDIS_URL`。接著在 Variables 貼入第 5 節所列的 production 值，特別是 `APP_ENV=production`。完成後觸發首次 deploy，打開 Deployment Logs，等待 build、Gunicorn 啟動與 healthcheck 通過。
+根目錄 `railway.toml` 已移除；`railway.worker.toml` 只是舊 Config as Code 過渡檔，不能再當成部署來源編輯。若要刪除過渡檔，必須先確認 `railway config migrate status` 不再列出任何仍設定 Config File path 的 service，且 `railway config plan` 顯示線上配置已與 `.railway/railway.ts` 一致；刪除應以獨立小 PR 進行，合併後觀察 web 與 worker deployment。`railway config migrate cutover` 只清除 IaC 已宣告 service 的 Config File path，不會啟動 deployment 或變更 volume；如需復原 cutover，應依 Railway 文件使用 `railway config migrate undo` 並重新規劃，而不是手動拼回多種來源。[2]
+
+### 7.1 初次部署或災後重建
+
+請先在 Railway 建立 Project 與 production environment，連接 GitHub repository 的 `main` 分支，並確認 `.railway/railway.ts` 對應目標 project 的 service 名稱、region 與資源配置。由授權維運人員執行 `railway config plan`；若這是全新 project，plan 應只顯示建立預期的 web、worker、Redis 與 volume。apply 後再加入或確認 Variables，特別是 `APP_ENV=production` 與 web/worker 完全相同的 `REDIS_URL`、`WEBHOOK_QUEUE_NAME`。完成後觸發 deploy，打開兩個 service 的 Deployment Logs，等待 build、web healthcheck 與 worker queue listener 啟動。
 
 | 步驟 | Railway 操作 | 預期證據 | 若失敗時的第一檢查點 |
 |---|---|---|---|
-| 1 | 建立 Web Service 並連接 `main` | source 指向正確 repository/branch | 是否選到 fork、舊 branch 或錯誤 service |
-| 2 | 連接 Redis service 或設定 `REDIS_URL` | Variables 有非空 Redis URL | `/readyz` 的 `missing_config` 是否含 `REDIS_URL` |
-| 3 | 設定所有 production Variables | `/readyz` 回 `{"status":"ready"...}` | 變數名稱拼字、scope 與 environment 是否正確 |
-| 4 | 確認 deploy 設定 | logs 顯示 Gunicorn 綁定 `$PORT` | `railway.toml` 是否在 root、`PORT` 是否被 Railway 注入 |
-| 5 | 等待 healthcheck | Deployment 顯示 Success | logs 是否有 import error、secret 缺失或 Redis 連線問題 |
-| 6 | 記錄公開 domain | 可取得 `https://<domain>/livez` | domain 是否已生成並正確指向 service |
+| 1 | 建立 project/environment 並連接正確 repository/branch | source 指向 `ludy2099201/line-class-advisor-bot@main` | 是否選到 fork、舊 branch 或錯誤 service |
+| 2 | 以 IaC plan/apply 建立 web、worker、Redis | plan 無意外刪除或額外 resource；apply 成功 | 是否 link 到正確 project/environment、CLI 是否使用預期 `.railway/railway.ts` |
+| 3 | 連接 Redis 並設定 `REDIS_URL` | web 與 worker Variables 都有非空 Redis URL | `/readyz` 的 `missing_config` 是否含 `REDIS_URL`；worker 是否因 Redis 缺失退出 |
+| 4 | 設定所有 production Variables | `/readyz` 回 `{"status":"ready"...}` | 變數名稱拼字、scope、environment 與 web/worker 差異 |
+| 5 | 檢查 web deploy 設定 | logs 顯示 Gunicorn 綁定 `$PORT`，healthcheck `/readyz` 成功 | start command 是否來自 IaC、`PORT` 是否由 Railway 注入 |
+| 6 | 檢查 worker deploy 設定 | logs 顯示 worker 啟動並監聽 `line_webhooks` | worker 是否誤設 public domain、`WEBHOOK_QUEUE_NAME` 是否與 web 相同 |
+| 7 | 記錄公開 domain | 可取得 `https://<domain>/livez` | domain 是否只指向 web service |
 
 Railway healthcheck 僅在 deployment 啟動階段用來判定新版本是否可接流量，不是持續監控機制；因此 production 仍應設定外部 uptime monitor 定期呼叫 `/livez` 與 `/readyz`。[3]
 
@@ -212,6 +237,8 @@ https://<railway-public-domain>/linebot
 | `Invalid LINE signature` | secret 不符、body 被改動或非 LINE 請求 | 比對 Railway 的 secret 與 LINE Console；檢查 proxy 是否改 body；不要記錄 secret |
 | `Duplicate LINE webhook event ignored` | LINE 重送已被安全去重 | 通常正常；若大量增加，檢查 webhook 延遲與 LINE error statistics |
 | `event deduplication is unavailable` | production Redis 去重無法使用 | 視為可用性事件；檢查 Redis、網路與 `REDIS_URL`，修復前不要繞過 |
+| `Webhook background queue is unavailable` | web 無法將 event 安全放入 RQ | 檢查 Redis、queue 名稱、web/worker variables 與 Redis 容量；LINE 會因 503 重送 |
+| `Webhook job failed` / `dead_lettered` | worker job 最終失敗並進入 RQ FailedJobRegistry | 先修根因並人工核對 LINE/Notion side effect；不要未核對就批次重送 |
 | `Risk alert push was not accepted` | LINE 管理員警報未被接受 | 依機構備援流程人工通知，檢查 admin user ID、channel 權限與 LINE API 回應 |
 | `Notion query failed` 或 429/529 | Notion schema、授權或速率限制問題 | 檢查欄位、integration 分享、`Retry-After`、流量尖峰與近期 schema 變更 |
 | Gemini 呼叫失敗或空結果 | key、模型、配額或上游暫時故障 | 檢查 Gemini console；風險路徑會保守轉成人工確認 |
@@ -223,7 +250,7 @@ https://<railway-public-domain>/linebot
 | 頻率 | 必做事項 | 完成證據 |
 |---|---|---|
 | 每日上課日前 | 檢查 `/readyz`、Railway 最近 deployment、關鍵 error log、管理員 LINE 告警可用性 | 維運日誌記錄時間與狀態 |
-| 每週 | 檢查 GitHub Actions、Dependabot PR、Notion 欄位變動、Redis 使用量與失效事件 | PR/Issue 或內部檢查表 |
+| 每週 | 檢查 GitHub Actions、Dependabot PR、Notion 欄位變動、Redis 使用量、RQ failed jobs 與失效事件 | PR/Issue 或內部檢查表 |
 | 每月 | 演練 webhook 驗簽、重送去重、Notion 限流、管理員告警與回滾；盤點成員權限 | 演練紀錄與改善事項 |
 | 每季或人員異動 | 輪替 secrets、移除離職人員 Notion/LINE/Railway/GitHub 權限、複查資料保留期 | 權限盤點與輪替紀錄 |
 | 每次 schema 或模型變更前 | 在 staging 執行測試、人工抽查、發佈計畫與回滾計畫 | PR、測試結果、核准紀錄 |
@@ -244,25 +271,33 @@ GitHub Actions 目前在 push 與 pull request 上執行 syntax check、pytest �
 
 production 下，系統會回 503 讓 LINE 後續重送，而不是以 instance-local state 冒重複 side effect 的風險。先檢查 Redis service 狀態、網路連線、`REDIS_URL` 及容量。恢復後觀察 `Duplicate LINE webhook event ignored` 是否出現，確認重送 event 沒有重複建立請假、筆記或警報。
 
-### 10.4 Notion 429、529、5xx 或資料讀不到
+### 10.4 webhook queue 或 worker 異常
+
+若 web logs 出現 `Webhook background queue is unavailable`，先檢查 Redis service 是否健康、web/worker 的 `REDIS_URL` 與 `WEBHOOK_QUEUE_NAME` 是否一致，以及 Redis 是否達到容量或連線上限。web 會在入列失敗時釋放尚未入列的 event claim 並回 503，讓 LINE 可以安全重送；不要以關閉驗簽、改用 memory queue 或略過 dedup 的方式恢復流量。
+
+若 worker 沒有消費，先確認 worker deployment 是否成功、logs 是否顯示監聽預期 queue、worker 是否使用同一 production environment 與 Redis。若看到 `Webhook job failed` 且 outcome 為 `dead_lettered`，job 已隔離在 RQ `FailedJobRegistry`；因整個 event 預設 `WEBHOOK_JOB_MAX_RETRIES=0`，維運人員必須先修復根因，並以 event ID、LINE 對話與 Notion 紀錄人工核對是否已有部分 side effect，才能決定是否受控補送或重建 job。不得未核對就批次 requeue。
+
+### 10.5 Notion 429、529、5xx 或資料讀不到
 
 Notion client 對唯讀查詢會尊重 `Retry-After` 並受限重試；不要在 incident 中手動不斷重送訊息製造額外流量。檢查 Notion status、integration 是否仍受邀於目標 database、欄位名稱/型別是否遭修改，以及流量是否突然增加。若是寫入失敗，因程式不自動重試，維運人員應以 event ID、Notion 紀錄與 LINE 對話確認是否需要受控補件，避免直接重送造成重複資料。
 
-### 10.5 高風險訊息或人工告警未送達
+### 10.6 高風險訊息或人工告警未送達
 
 對明確危機訊號，系統固定回覆求助與緊急資源資訊，並嘗試發送管理員告警。值班人員仍必須依補習班核准的危機流程處理，不可只依賴 Bot 狀態。若看到 `Risk alert push was not accepted` 或沒有管理員 ACK，立即使用機構備援聯絡方式通知值班主管；再檢查 `ADMIN_LINE_USER_ID`、LINE channel 的 push 能力與管理員是否仍可接收訊息。臺灣的 1925 安心專線提供 24 小時心理諮詢；在可能存在立即危險時，應由人工依既定程序聯絡當地緊急服務或適當專業人員。[11]
 
-### 10.6 個資疑慮或疑似外洩
+### 10.7 個資疑慮或疑似外洩
 
 立即停止不必要的資料共享與該功能的後續寫入，保全最小必要日誌和時間線，通知機構指定的個資負責人，並依既定事故應變程序處置。不要把原始學生資料複製到 issue、公開 log、聊天群組或未加密 spreadsheet。教育部規範要求補習班有事故控制、調查、通知與通報的應變機制；機構應依實際情況與主管機關要求採取後續行動。[9]
 
 ## 11. 發版、回滾與變更管理
 
-所有 production 變更應由 feature branch 發起 pull request，並在合併前完成 CI、人工 code review、Notion schema 檢查和必要的 staging 測試。不要直接在 Railway Console 編輯程式碼或修改與 repository 不一致的 start command；`railway.toml` 是部署設定的版本化來源。[2]
+所有 production 變更應由 feature branch 發起 pull request，並在合併前完成 CI、人工 code review、Notion schema 檢查和必要的 staging 測試。不要直接在 Railway Console 編輯程式碼或修改與 `.railway/railway.ts` 不一致的 start command；IaC 檔是部署設定的版本化來源，但只有經 `railway config plan` 審核並由核准人員 `apply` 後才會改變線上狀態。[2]
 
 | 情境 | 建議程序 | 驗證 |
 |---|---|---|
-| 一般程式變更 | feature branch → PR → CI → review → merge `main` → Railway deploy | `/readyz` 200、LINE verify、關鍵流程 smoke test |
+| 一般程式變更 | feature branch → PR → CI → review → merge `main` → Railway deploy | `/readyz` 200、worker 監聽 queue、LINE verify、關鍵流程 smoke test |
+| Railway IaC 變更 | 修改 `.railway/railway.ts` → PR review → merge 後由授權人員 `railway config plan` → 核准 diff → `apply` | plan 無意外變更；web/worker/Redis deployment 成功 |
+| 舊 Config as Code 收尾 | `railway config migrate status` 無剩餘 config file path → 小 PR 刪除過渡檔 → 觀察重新部署 | `railway config plan` 顯示 up to date；worker 正常監聽 queue |
 | 依賴安全更新 | Dependabot PR → CI → review → merge | `pip-audit`、pytest、deployment logs 正常 |
 | Notion schema 變更 | staging schema → staging test → 變更窗口 → production schema | 查詢與寫入成功，無 validation error |
 | 緊急回滾 | 在 Railway 重新部署前一個已知良好 deployment，並建立追蹤 issue | `/readyz` 200、webhook 可驗簽、事件未重複 |
@@ -272,14 +307,14 @@ Railway 的 deployment healthcheck 在新版本可回 200 前不會切換流量�
 
 ## 12. 目前限制與下一階段改善
 
-目前 webhook 路徑仍在 HTTP request 內同步執行 router、Notion 與 Gemini；儘管 event 去重降低了重送副作用，下一階段仍應導入背景 worker、queue 與 dead-letter 管理，讓 webhook 更快 ACK。角色型授權、學生資料遮罩、Notion schema contract、資料快取與 FAQ 黃金測試集也仍是下一輪優先項目。
+背景 worker、queue、event 去重與 dead-letter 隔離已導入；下一階段重點是改善 worker app 生命週期與效能、補強角色型授權、擴大學生資料遮罩、驗證 Select/Status option 與資料內容層級的 Notion contract、以及建立 FAQ 黃金測試集。`WEBHOOK_JOB_MAX_RETRIES` 仍應維持 0，直到每個 LINE/Notion 寫入路徑都有可驗證的跨服務冪等性。
 
 在這些工作完成前，務必限制具敏感資料功能的使用者範圍、定期抽查群組回覆、並讓人類行政/教師保留最終決策權。任何模型、資料庫或平台設定改動都應被視為 production 變更，需有測試、審查與回滾計畫。
 
 ## 參考資料
 
 [1]: https://github.com/ludy2099201/line-class-advisor-bot "line-class-advisor-bot 原始碼與 README"
-[2]: https://docs.railway.com/reference/config-as-code "Railway Docs — Config as Code"
+[2]: https://docs.railway.com/infrastructure-as-code "Railway Docs — Infrastructure as Code"
 [3]: https://docs.railway.com/guides/healthchecks "Railway Docs — Healthchecks"
 [4]: https://developers.line.biz/en/docs/messaging-api/verify-webhook-signature/ "LINE Developers — Verify webhook signature"
 [5]: https://developers.line.biz/en/docs/messaging-api/retrying-api-request/ "LINE Developers — Retry failed API requests"
@@ -289,3 +324,4 @@ Railway 的 deployment healthcheck 在新版本可回 200 前不會切換流量�
 [9]: https://edu.law.moe.gov.tw/LawContent.aspx?id=GL001305 "教育部 — 短期補習班個人資料檔案安全維護計畫實施辦法"
 [10]: https://docs.github.com/en/code-security/tutorials/secure-your-dependencies/automate-dependabot-with-actions "GitHub Docs — Automate Dependabot with Actions"
 [11]: https://www.mohw.gov.tw/cp-16-19209-1.html "衛生福利部 — 全年無休的自殺防治守護者：安心專線 1925"
+[12]: https://python-rq.org/docs/ "RQ Documentation"
