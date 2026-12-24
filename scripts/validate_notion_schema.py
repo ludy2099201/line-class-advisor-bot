@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """驗證直接依賴的 Notion 資料庫 schema；不建立或修改任何 Notion 資料。"""
 import os
-import sys
 from typing import Dict, Iterable, Tuple
 
 import requests
@@ -9,22 +8,113 @@ import requests
 API_BASE = "https://api.notion.com/v1"
 API_VERSION = "2022-06-28"
 
-# (environment variable, label, required property name -> allowed Notion types)
-CONTRACTS: Iterable[Tuple[str, str, Dict[str, set[str]]]] = (
+# (allowed Notion types, required)
+# 必填欄位缺失會失敗；選填欄位只有存在但型別錯誤時才失敗。
+PropertyContract = Tuple[set[str], bool]
+
+# (environment variable, label, property name -> contract)
+CONTRACTS: Iterable[Tuple[str, str, Dict[str, PropertyContract]]] = (
     (
         "NOTION_DB_FAQ",
         "FAQ",
-        {"啟用": {"checkbox"}, "問題": {"title"}, "答案": {"rich_text"}, "關鍵字": {"rich_text", "multi_select"}},
+        {
+            "啟用": ({"checkbox"}, True),
+            "問題": ({"title"}, True),
+            "答案": ({"rich_text"}, True),
+            "關鍵字": ({"rich_text", "multi_select"}, True),
+        },
     ),
     (
         "NOTION_DB_CLASSES",
         "Classes",
-        {"開課中": {"checkbox"}, "班名": {"title"}, "時段": {"rich_text"}, "上課週幾": {"multi_select"}},
+        {
+            "開課中": ({"checkbox"}, True),
+            "班名": ({"title"}, True),
+            "時段": ({"rich_text"}, True),
+            "上課週幾": ({"multi_select"}, True),
+        },
     ),
     (
         "NOTION_DB_LINE_GROUPS",
         "LINE Groups",
-        {"群組名稱": {"title"}, "LINE groupId": {"rich_text"}, "對應班級": {"rich_text"}, "啟用狀態": {"select"}},
+        {
+            "群組名稱": ({"title"}, True),
+            "LINE groupId": ({"rich_text"}, True),
+            "對應班級": ({"rich_text"}, True),
+            "啟用狀態": ({"select"}, True),
+        },
+    ),
+    (
+        "NOTION_DB_SCHEDULE",
+        "Schedule",
+        {
+            "課程標題": ({"title"}, True),
+            "上課時段": ({"date"}, True),
+            "課程主題": ({"rich_text"}, False),
+            "教室": ({"rich_text"}, False),
+            "備註": ({"rich_text"}, False),
+        },
+    ),
+    (
+        "NOTION_DB_HOMEWORK",
+        "Homework",
+        {
+            "作業名稱": ({"title"}, True),
+            "截止日": ({"date"}, True),
+            "班級": ({"rich_text"}, True),
+            "科目": ({"select"}, False),
+            "內容": ({"rich_text"}, False),
+        },
+    ),
+    (
+        "NOTION_DB_EXAMS",
+        "Exams",
+        {
+            "考試名稱": ({"title"}, True),
+            "考試日期": ({"date"}, True),
+            "科目": ({"select"}, False),
+            "範圍": ({"rich_text"}, False),
+            "班級": ({"rich_text"}, False),
+        },
+    ),
+    (
+        "NOTION_DB_LEAVES",
+        "Leaves",
+        {
+            "學生姓名": ({"title"}, True),
+            "請假日期": ({"date"}, True),
+            "原因": ({"rich_text"}, True),
+            "登記來源": ({"select"}, True),
+            "狀態": ({"status"}, True),
+            "userId_hash": ({"rich_text"}, True),
+        },
+    ),
+    (
+        "NOTION_DB_AI_ALERTS",
+        "AI Alerts",
+        {
+            "事件標題": ({"title"}, True),
+            "類型": ({"select"}, True),
+            "等級": ({"select"}, True),
+            "摘要": ({"rich_text"}, True),
+            "處理狀態": ({"status"}, True),
+        },
+    ),
+    (
+        "NOTION_DB_NOTES",
+        "Notes",
+        {
+            "筆記標題": ({"title"}, True),
+            "學生姓名": ({"rich_text"}, True),
+            "記錄日期": ({"date"}, True),
+            "課程": ({"rich_text"}, False),
+            "老師": ({"rich_text"}, False),
+            "學習表現": ({"select"}, False),
+            "情緒狀態": ({"select"}, False),
+            "筆記內容": ({"rich_text"}, False),
+            "追蹤事項": ({"rich_text"}, False),
+            "LINE 記錄者 userId": ({"rich_text"}, False),
+        },
     ),
 )
 
@@ -54,11 +144,13 @@ def main() -> int:
             continue
         payload = response.json()
         actual = payload.get("properties", {})
-        for property_name, allowed_types in properties.items():
+        for property_name, (allowed_types, required) in properties.items():
             item = actual.get(property_name)
             if not item:
-                failures.append(f"{label}:property_missing:{property_name}")
-            elif item.get("type") not in allowed_types:
+                if required:
+                    failures.append(f"{label}:property_missing:{property_name}")
+                continue
+            if item.get("type") not in allowed_types:
                 allowed = "/".join(sorted(allowed_types))
                 failures.append(f"{label}:type_mismatch:{property_name}:expected_{allowed}:actual_{item.get('type')}")
 
