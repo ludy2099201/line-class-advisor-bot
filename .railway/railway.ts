@@ -7,12 +7,13 @@
  * - line-class-advisor-bot：背景 RQ Worker service（原綁定 /railway.worker.toml）
  * - Redis：Redis 8.2 與 5000 MB volume（us-east4-eqdc4a）
  *
- * 切換前注意事項：
+ * 維運注意事項：
  * 1. 本檔僅在透過 Railway CLI 執行 `railway config plan` / `railway config apply` 時生效，
  *    Railway 部署時不會自動讀取 `.railway/`。
  * 2. 執行 `railway config apply` 前，務必先跑 `railway config plan` 確認 diff 僅套用預期變更。
- * 3. 完成 `railway config migrate cutover` 前，請勿刪除根目錄的
- *    `railway.toml` 與 `railway.worker.toml`。
+ * 3. 根目錄 `railway.toml` 已移除；`railway.worker.toml` 僅為過渡檔。
+ *    刪除前應確認 `railway config migrate status` 無剩餘 Config File path，
+ *    且 `railway config plan` 顯示線上配置已一致。
  */
 import { defineRailway, github, preserve, project, redis, service } from "railway/iac";
 
